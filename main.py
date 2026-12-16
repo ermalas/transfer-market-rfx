@@ -1,216 +1,331 @@
 
-import os
-import html
-import sqlite3
 import asyncio
+import os
+import sqlite3
 
+from aiohttp import web
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import Command
-from aiogram.types import (
-    Message, CallbackQuery, ReplyKeyboardMarkup,
-    KeyboardButton, InlineKeyboardMarkup, InlineKeyboardButton
-)
-from aiogram.fsm.state import State, StatesGroup
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+    ReplyKeyboardMarkup,
+    KeyboardButton,
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
-TOKEN = os.getenv("BOT_TOKEN")
-ADMIN_GROUP_ID = os.getenv("ADMIN_GROUP_ID")
-PUBLISH_CHANNEL_ID = os.getenv("PUBLISH_CHANNEL_ID")
 
-if not TOKEN or not ADMIN_GROUP_ID or not PUBLISH_CHANNEL_ID:
-    raise RuntimeError(
-        "Добавь BOT_TOKEN, ADMIN_GROUP_ID и PUBLISH_CHANNEL_ID в Render"
-    )
+# =========================
+# НАСТРОЙКИ
+# =========================
 
-ADMIN_GROUP_ID = int(ADMIN_GROUP_ID)
-PUBLISH_CHANNEL_ID = int(PUBLISH_CHANNEL_ID)
+BOT_TOKEN = os.getenv("BOT_TOKEN")
+ADMIN_GROUP_ID = int(os.getenv("ADMIN_GROUP_ID", "0"))
+PUBLISH_CHANNEL_ID = int(os.getenv("PUBLISH_CHANNEL_ID", "0"))
+
+if not BOT_TOKEN:
+    raise RuntimeError("Не задан BOT_TOKEN в переменных Render")
 
 bot = Bot(
-    TOKEN,
+    token=BOT_TOKEN,
     default=DefaultBotProperties(parse_mode=ParseMode.HTML)
 )
+
 dp = Dispatcher(storage=MemoryStorage())
 
-db = sqlite3.connect("tm.db", check_same_thread=False)
-db.execute("""
+
+# =========================
+# БАЗА ДАННЫХ
+# =========================
+
+db = sqlite3.connect("tm.db")
+cursor = db.cursor()
+
+cursor.execute("""
 CREATE TABLE IF NOT EXISTS requests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER,
+    username TEXT,
     category TEXT,
     content TEXT,
     status TEXT DEFAULT 'pending'
 )
 """)
+
 db.commit()
 
-MENU = [
-    ["⚽ Поиск игроков", "🔎 Поиск товы"],
-    ["🆓 Свободный агент", "🏁 Завершение карьеры"],
-    ["🔄 Возвращение карьеры", "🔁 Переход в клуб"],
-    ["👟 Смена позиции", "✏️ Смена никнейма"],
-    ["🛡️ Поддержка"]
-]
 
-keyboard = ReplyKeyboardMarkup(
-    keyboard=[
-        [KeyboardButton(text=x) for x in row]
-        for row in MENU
-    ],
-    resize_keyboard=True
-)
+# =========================
+# КАТЕГОРИИ И ПОЛЯ
+# =========================
+
+FORMS = {
+    "search_players": {
+        "name": "⚽ Поиск игроков",
+        "fields": ["Название", "P.S."]
+    },
+    "search_match": {
+        "name": "🔎 Поиск товы",
+        "fields": ["Название", "P.S."]
+    },
+    "free_agent": {
+        "name": "🆓 Свободный агент",
+        "fields": [
+            "Roblox nickname",
+            "Позиция",
+            "Последний клуб"
+        ]
+    },
+    "career_end": {
+        "name": "🏁 Завершение карьеры",
+        "fields": [
+            "Roblox nickname",
+            "Причина"
+        ]
+    },
+    "career_return": {
+        "name": "🔄 Возвращение карьеры",
+        "fields": [
+            "Roblox nickname",
+            "Последний клуб",
+            "Позиция"
+        ]
+    },
+    "club_transfer": {
+        "name": "🔁 Переход в клуб",
+        "fields": [
+            "Roblox nickname",
+            "Текущий клуб",
+            "Желаемый клуб",
+            "Позиция"
+        ]
+    },
+    "position_change": {
+        "name": "👟 Смена позиции",
+        "fields": [
+            "Roblox nickname",
+            "Текущая позиция",
+            "Новая позиция"
+        ]
+    },
+    "nickname_change": {
+        "name": "✏️ Смена никнейма",
+        "fields": [
+            "Старый никнейм",
+            "Новый никнейм"
+        ]
+    },
+    "support": {
+        "name": "🛡️ Поддержка",
+        "fields": ["Опиши свою проблему"]
+    }
+}
+
+
+# =========================
+# СОСТОЯНИЯ
+# =========================
 
 class Form(StatesGroup):
     filling = State()
 
-FORMS = {
-    "⚽ Поиск игроков": [
-        "Название:",
-        "P.S.:"
-    ],
-    "🔎 Поиск товы": [
-        "Название:",
-        "P.S.:"
-    ],
-    "🆓 Свободный агент": [
-        "Твой Roblox никнейм:",
-        "Игровая позиция:",
-        "Последний клуб:"
-    ],
-    "🏁 Завершение карьеры": [
-        "Твой Roblox никнейм:",
-        "Причина завершения карьеры:"
-    ],
-    "🔄 Возвращение карьеры": [
-        "Твой Roblox никнейм:",
-        "Последний клуб:",
-        "Игровая позиция:"
-    ],
-    "🔁 Переход в клуб": [
-        "Твой Roblox никнейм:",
-        "Текущий клуб:",
-        "Желаемый клуб:",
-        "Игровая позиция:"
-    ],
-    "👟 Смена позиции": [
-        "Твой Roblox никнейм:",
-        "Текущая позиция:",
-        "Новая позиция:"
-    ],
-    "✏️ Смена никнейма": [
-        "Старый никнейм:",
-        "Новый никнейм:"
-    ],
-    "🛡️ Поддержка": [
-        "Опиши своё обращение:"
-    ]
-}
+
+# =========================
+# КЛАВИАТУРЫ
+# =========================
+
+def main_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="⚽ Поиск игроков"),
+                KeyboardButton(text="🔎 Поиск товы")
+            ],
+            [
+                KeyboardButton(text="🆓 Свободный агент"),
+                KeyboardButton(text="🏁 Завершение карьеры")
+            ],
+            [
+                KeyboardButton(text="🔄 Возвращение карьеры"),
+                KeyboardButton(text="🔁 Переход в клуб")
+            ],
+            [
+                KeyboardButton(text="👟 Смена позиции"),
+                KeyboardButton(text="✏️ Смена никнейма")
+            ],
+            [
+                KeyboardButton(text="🛡️ Поддержка")
+            ]
+        ],
+        resize_keyboard=True
+    )
+
+
+def admin_keyboard(request_id):
+    builder = InlineKeyboardBuilder()
+
+    builder.row(
+        InlineKeyboardButton(
+            text="✅ Одобрить",
+            callback_data=f"approve:{request_id}"
+        ),
+        InlineKeyboardButton(
+            text="❌ Отклонить",
+            callback_data=f"reject:{request_id}"
+        )
+    )
+
+    return builder.as_markup()
+
+
+# =========================
+# ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ
+# =========================
+
+def get_category_by_name(name):
+    for key, value in FORMS.items():
+        if value["name"] == name:
+            return key
+    return None
+
+
+async def start_form(message: Message, state: FSMContext, category: str):
+    form = FORMS[category]
+
+    await state.set_state(Form.filling)
+    await state.update_data(
+        category=category,
+        answers=[],
+        current_field=0
+    )
+
+    first_field = form["fields"][0]
+
+    await message.answer(
+        f"<b>{form['name']}</b>\n\n"
+        f"Введи: <b>{first_field}</b>\n\n"
+        f"Для отмены напиши /cancel"
+    )
+
+
+# =========================
+# КОМАНДЫ
+# =========================
 
 @dp.message(Command("start"))
 async def start(message: Message, state: FSMContext):
     await state.clear()
+
     await message.answer(
-        "⚽ <b>FUT TRANSFER MARKET</b>\n\n"
-        "Добро пожаловать в официальный бот ТМ по Roblox RFX!\n\n"
-        "Выбери нужный раздел:",
-        reply_markup=keyboard
+        "👋 <b>Добро пожаловать в FUT TRANSFER MARKET!</b>\n\n"
+        "Выбери нужный раздел в меню ниже.",
+        reply_markup=main_keyboard()
     )
+
 
 @dp.message(Command("id"))
 async def get_id(message: Message):
     await message.answer(
-        f"ID этого чата: <code>{message.chat.id}</code>"
+        f"ID этого чата:\n<code>{message.chat.id}</code>"
     )
+
 
 @dp.message(Command("cancel"))
 async def cancel(message: Message, state: FSMContext):
     await state.clear()
+
     await message.answer(
-        "Заявка отменена.",
-        reply_markup=keyboard
+        "❌ Заявка отменена.",
+        reply_markup=main_keyboard()
     )
 
-@dp.message(F.text.in_(FORMS.keys()))
-async def begin_form(message: Message, state: FSMContext):
-    category = message.text
-    await state.update_data(
-        category=category,
-        questions=FORMS[category],
-        answers=[],
-        step=0
-    )
-    await state.set_state(Form.filling)
-    await message.answer(
-        f"<b>{html.escape(category)}</b>\n\n"
-        f"{FORMS[category][0]}\n\n"
-        "Для отмены напиши /cancel"
-    )
+
+# =========================
+# НАЧАЛО ЗАЯВКИ
+# =========================
+
+@dp.message(F.text)
+async def choose_category(message: Message, state: FSMContext):
+    category = get_category_by_name(message.text)
+
+    if not category:
+        return
+
+    await start_form(message, state, category)
+
+
+# =========================
+# ЗАПОЛНЕНИЕ ЗАЯВКИ
+# =========================
 
 @dp.message(Form.filling)
 async def process_form(message: Message, state: FSMContext):
     if not message.text:
-        await message.answer("Отправь ответ текстом.")
+        await message.answer("Пожалуйста, отправь текст.")
         return
 
     data = await state.get_data()
-    answers = data["answers"]
-    questions = data["questions"]
-    step = data["step"]
-
-    answers.append(message.text.strip())
-    step += 1
-
-    if step < len(questions):
-        await state.update_data(
-            answers=answers,
-            step=step
-        )
-        await message.answer(questions[step])
-        return
 
     category = data["category"]
+    answers = data["answers"]
+    current_field = data["current_field"]
 
-    content = "\n".join(
-        f"<b>{html.escape(q)}</b> {html.escape(a)}"
-        for q, a in zip(questions, answers)
+    form = FORMS[category]
+    fields = form["fields"]
+
+    answers.append(message.text.strip())
+    current_field += 1
+
+    if current_field < len(fields):
+        await state.update_data(
+            answers=answers,
+            current_field=current_field
+        )
+
+        await message.answer(
+            f"Введи: <b>{fields[current_field]}</b>"
+        )
+        return
+
+    # Все поля заполнены
+    content = f"<b>{form['name']}</b>\n\n"
+
+    for field, answer in zip(fields, answers):
+        content += f"<b>{field}:</b> {answer}\n"
+
+    username = (
+        f"@{message.from_user.username}"
+        if message.from_user.username
+        else message.from_user.full_name
     )
 
-    cursor = db.execute(
+    cursor.execute(
         """
-        INSERT INTO requests (user_id, category, content)
-        VALUES (?, ?, ?)
+        INSERT INTO requests (user_id, username, category, content)
+        VALUES (?, ?, ?, ?)
         """,
-        (message.from_user.id, category, content)
+        (
+            message.from_user.id,
+            username,
+            category,
+            content
+        )
     )
+
     db.commit()
 
     request_id = cursor.lastrowid
 
-    username = (
-        f"@{html.escape(message.from_user.username)}"
-        if message.from_user.username
-        else "Не указан"
-    )
-
-    admin_keyboard = InlineKeyboardMarkup(
-        inline_keyboard=[[
-            InlineKeyboardButton(
-                text="✅ Одобрить",
-                callback_data=f"approve:{request_id}"
-            ),
-            InlineKeyboardButton(
-                text="❌ Отклонить",
-                callback_data=f"reject:{request_id}"
-            )
-        ]]
-    )
-
     admin_text = (
-        f"📥 <b>НОВАЯ ЗАЯВКА #{request_id}</b>\n\n"
-        f"📌 Раздел: {html.escape(category)}\n"
-        f"👤 Пользователь: {username}\n"
+        f"📩 <b>Новая заявка #{request_id}</b>\n\n"
+        f"👤 Отправитель: {username}\n"
         f"🆔 ID: <code>{message.from_user.id}</code>\n\n"
         f"{content}"
     )
@@ -219,139 +334,194 @@ async def process_form(message: Message, state: FSMContext):
         await bot.send_message(
             ADMIN_GROUP_ID,
             admin_text,
-            reply_markup=admin_keyboard
+            reply_markup=admin_keyboard(request_id)
         )
-    except Exception:
-        db.execute(
-            "DELETE FROM requests WHERE id = ?",
-            (request_id,)
-        )
-        db.commit()
 
         await message.answer(
-            "Не удалось отправить заявку. "
-            "Проверь настройки группы администрации."
+            "✅ <b>Заявка отправлена администраторам!</b>\n\n"
+            "Ожидай решения.",
+            reply_markup=main_keyboard()
         )
-        await state.clear()
-        return
 
-    await message.answer(
-        f"✅ <b>Заявка #{request_id} отправлена!</b>\n\n"
-        "Ожидай решения администрации.",
-        reply_markup=keyboard
-    )
+    except Exception as error:
+        print("Ошибка отправки в админ-группу:", error)
+
+        await message.answer(
+            "⚠️ Не удалось отправить заявку. "
+            "Попробуй позже.",
+            reply_markup=main_keyboard()
+        )
+
     await state.clear()
 
 
-@dp.callback_query(F.data.startswith(("approve:", "reject:")))
-async def decide_request(callback: CallbackQuery):
+# =========================
+# ОДОБРЕНИЕ ЗАЯВКИ
+# =========================
 
+@dp.callback_query(F.data.startswith("approve:"))
+async def approve_request(callback: CallbackQuery):
     if callback.message.chat.id != ADMIN_GROUP_ID:
-        await callback.answer(
-            "Кнопка доступна только в группе администрации.",
-            show_alert=True
-        )
+        await callback.answer("Нет доступа.", show_alert=True)
         return
 
-    action, request_id = callback.data.split(":")
-    request_id = int(request_id)
+    request_id = int(callback.data.split(":")[1])
 
-    row = db.execute(
-        "SELECT user_id, category, content, status "
-        "FROM requests WHERE id = ?",
+    cursor.execute(
+        "SELECT user_id, content, status FROM requests WHERE id = ?",
         (request_id,)
-    ).fetchone()
+    )
+    request = cursor.fetchone()
 
-    if not row:
-        await callback.answer(
-            "Заявка не найдена.",
-            show_alert=True
-        )
+    if not request:
+        await callback.answer("Заявка не найдена.", show_alert=True)
         return
 
-    user_id, category, content, status = row
+    user_id, content, status = request
 
     if status != "pending":
-        await callback.answer(
-            "Заявка уже обработана.",
-            show_alert=True
-        )
+        await callback.answer("Эта заявка уже обработана.")
         return
 
-    if action == "approve":
-
-        # Сначала публикуем заявку в канале
-        publication = (
-            f"⚽ <b>FUT TRANSFER MARKET</b>\n\n"
-            f"📌 <b>{html.escape(category)}</b>\n\n"
-            f"{content}\n\n"
-            f"━━━━━━━━━━━━━━\n"
-            f"🛡️ <b>FUT TRANSFER MARKET | RFX</b>"
-        )
-
-        try:
-            await bot.send_message(
-                PUBLISH_CHANNEL_ID,
-                publication
-            )
-        except Exception as error:
-            await callback.answer(
-                "Не удалось опубликовать. Проверь права бота в канале.",
-                show_alert=True
-            )
-            return
-
-        new_status = "approved"
-        result = "✅ ОДОБРЕНА И ОПУБЛИКОВАНА"
-        user_text = (
-            f"✅ Твоя заявка #{request_id} одобрена "
-            "и опубликована в канале ТМ!"
-        )
-
-    else:
-        new_status = "rejected"
-        result = "❌ ОТКЛОНЕНА"
-        user_text = (
-            f"❌ Твоя заявка #{request_id} отклонена администрацией ТМ."
-        )
-
-    cursor = db.execute(
-        """
-        UPDATE requests
-        SET status = ?
-        WHERE id = ? AND status = 'pending'
-        """,
-        (new_status, request_id)
+    cursor.execute(
+        "UPDATE requests SET status = 'approved' "
+        "WHERE id = ? AND status = 'pending'",
+        (request_id,)
     )
     db.commit()
 
     if cursor.rowcount == 0:
-        await callback.answer(
-            "Заявка уже обработана.",
-            show_alert=True
-        )
+        await callback.answer("Заявка уже обработана.")
         return
 
     try:
-        await bot.send_message(user_id, user_text)
-    except Exception:
-        pass
+        await bot.send_message(
+            PUBLISH_CHANNEL_ID,
+            content
+        )
 
-    await callback.message.edit_reply_markup(
-        reply_markup=None
+        await bot.send_message(
+            user_id,
+            "✅ <b>Твоя заявка одобрена!</b>\n\n"
+            "Она опубликована в канале."
+        )
+
+        await callback.message.edit_text(
+            callback.message.text + "\n\n✅ <b>ОДОБРЕНО</b>"
+        )
+
+        await callback.answer("Заявка одобрена!")
+
+    except Exception as error:
+        print("Ошибка публикации:", error)
+
+        cursor.execute(
+            "UPDATE requests SET status = 'pending' WHERE id = ?",
+            (request_id,)
+        )
+        db.commit()
+
+        await callback.answer(
+            "Ошибка публикации. Проверь права бота в канале.",
+            show_alert=True
+        )
+
+
+# =========================
+# ОТКЛОНЕНИЕ ЗАЯВКИ
+# =========================
+
+@dp.callback_query(F.data.startswith("reject:"))
+async def reject_request(callback: CallbackQuery):
+    if callback.message.chat.id != ADMIN_GROUP_ID:
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    request_id = int(callback.data.split(":")[1])
+
+    cursor.execute(
+        "SELECT user_id, status FROM requests WHERE id = ?",
+        (request_id,)
+    )
+    request = cursor.fetchone()
+
+    if not request:
+        await callback.answer("Заявка не найдена.", show_alert=True)
+        return
+
+    user_id, status = request
+
+    if status != "pending":
+        await callback.answer("Эта заявка уже обработана.")
+        return
+
+    cursor.execute(
+        "UPDATE requests SET status = 'rejected' "
+        "WHERE id = ? AND status = 'pending'",
+        (request_id,)
+    )
+    db.commit()
+
+    if cursor.rowcount == 0:
+        await callback.answer("Заявка уже обработана.")
+        return
+
+    try:
+        await bot.send_message(
+            user_id,
+            "❌ <b>Твоя заявка отклонена администрацией.</b>"
+        )
+    except Exception as error:
+        print("Не удалось уведомить пользователя:", error)
+
+    await callback.message.edit_text(
+        callback.message.text + "\n\n❌ <b>ОТКЛОНЕНО</b>"
     )
 
-    await callback.message.answer(
-        f"Заявка #{request_id}: <b>{result}</b>\n"
-        f"Решение принял: "
-        f"{html.escape(callback.from_user.full_name)}"
+    await callback.answer("Заявка отклонена.")
+
+
+# =========================
+# ВЕБ-СЕРВЕР ДЛЯ RENDER
+# =========================
+
+async def health(request):
+    return web.Response(text="FUT TRANSFER MARKET is running!")
+
+
+async def start_web():
+    app = web.Application()
+    app.router.add_get("/", health)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+
+    port = int(os.environ.get("PORT", 10000))
+
+    site = web.TCPSite(
+        runner,
+        "0.0.0.0",
+        port
     )
 
-    await callback.answer("Решение сохранено!")
+    await site.start()
 
+    return runner
+
+
+# =========================
+# ЗАПУСК
+# =========================
 
 async def main():
-    await dp.start_polling(bot)
+    runner = await start_web()
+
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await runner.cleanup()
+        await bot.session.close()
+        db.close()
 
 
 if __name__ == "__main__":
